@@ -4,6 +4,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   web:
     runs-on: ubuntu-latest
@@ -20,3 +23,187 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: "4"
           command: deploy --name amari-saha --assets dist --compatibility-date 2026-12-01
+
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      KEY_PASS: ${{ secrets.KEY_PASS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Signing key (created only once)
+        run: |
+          if [ ! -f app.p12 ]; then
+            keytool -genkeypair -storetype PKCS12 -keystore app.p12 -storepass:env KEY_PASS -keypass:env KEY_PASS -alias app -keyalg RSA -keysize 3072 -validity 10000 -dname CN=Amari
+            git config user.name github-actions
+            git config user.email github-actions@users.noreply.github.com
+            git add app.p12
+            git commit -m "Add signing key"
+            git push
+          fi
+      - name: Create Android project
+        run: |
+          P=android/app/src/main
+          mkdir -p $P/java/com/omar/amarisaha $P/res/drawable-nodpi $P/res/mipmap-anydpi-v26 $P/res/values
+          cp icon-512.png $P/res/drawable-nodpi/icon.png
+
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > android/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.omar.amarisaha'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.omar.amarisaha'
+              minSdk 29
+              targetSdk 34
+              versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER'))
+              versionName "1." + System.getenv('GITHUB_RUN_NUMBER')
+            }
+            signingConfigs { release {
+              storeFile file('../../app.p12')
+              storePassword System.getenv('KEY_PASS')
+              keyAlias 'app'
+              keyPassword System.getenv('KEY_PASS')
+            } }
+            buildTypes { release { minifyEnabled false; signingConfig signingConfigs.release } }
+          }
+          EOF
+
+          cat > $P/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="ئاماری ساحە" android:icon="@mipmap/ic_launcher" android:theme="@style/App">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+                  android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > $P/res/values/styles.xml <<'EOF'
+          <resources>
+            <color name="bg">#0A1120</color>
+            <style name="App" parent="android:Theme.Material.NoActionBar">
+              <item name="android:windowBackground">@color/bg</item>
+              <item name="android:statusBarColor">@color/bg</item>
+              <item name="android:navigationBarColor">@color/bg</item>
+            </style>
+          </resources>
+          EOF
+
+          cat > $P/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@color/bg"/>
+            <foreground><inset android:drawable="@drawable/icon" android:inset="16%"/></foreground>
+          </adaptive-icon>
+          EOF
+
+          cat > $P/java/com/omar/amarisaha/MainActivity.java <<'EOF'
+          package com.omar.amarisaha;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+            static final String HOST = "amari-saha.staticserver98.workers.dev";
+            WebView web;
+            ValueCallback<Uri[]> picker;
+
+            protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              web = new WebView(this);
+              web.setBackgroundColor(0xFF0A1120);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.addJavascriptInterface(new Bridge(), "Android");
+              web.setWebViewClient(new WebViewClient() {
+                public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  if (HOST.equals(r.getUrl().getHost())) return false;
+                  try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (Exception e) {}
+                  return true;
+                }
+              });
+              web.setWebChromeClient(new WebChromeClient() {
+                public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (picker != null) picker.onReceiveValue(null);
+                  picker = cb;
+                  Intent i = new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+                  startActivityForResult(i, 1);
+                  return true;
+                }
+              });
+              setContentView(web);
+              web.loadUrl("https://" + HOST + "/");
+            }
+
+            protected void onActivityResult(int req, int res, Intent data) {
+              if (picker != null) picker.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+              picker = null;
+            }
+
+            public void onBackPressed() {
+              if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+            }
+
+            void send(String b64, String name, String mime, String pkg, String num) {
+              try {
+                ContentValues c = new ContentValues();
+                c.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                c.put(MediaStore.Downloads.MIME_TYPE, mime);
+                Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c);
+                try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                  out.write(Base64.decode(b64, Base64.DEFAULT));
+                }
+                Intent i = new Intent(Intent.ACTION_SEND).setType(mime)
+                    .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                if (pkg != null && !pkg.isEmpty()) {
+                  i.setPackage(pkg);
+                  if (num != null && !num.isEmpty()) i.putExtra("jid", num.replaceAll("[^0-9]", "") + "@s.whatsapp.net");
+                }
+                try { startActivity(i); }
+                catch (ActivityNotFoundException e) { i.setPackage(null); startActivity(Intent.createChooser(i, name)); }
+              } catch (Exception e) {
+                Toast.makeText(this, "هەڵە: " + e.getMessage(), Toast.LENGTH_LONG).show();
+              }
+            }
+
+            class Bridge {
+              @JavascriptInterface public void sharePdf(String b64, String name, String pkg, String num) {
+                runOnUiThread(() -> send(b64, name, "application/pdf", pkg, num));
+              }
+              @JavascriptInterface public void shareFile(String b64, String name, String mime) {
+                runOnUiThread(() -> send(b64, name, mime, null, null));
+              }
+            }
+          }
+          EOF
+      - name: Build APK
+        run: gradle -p android assembleRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amari-saha-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
